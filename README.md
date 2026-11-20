@@ -138,7 +138,7 @@ minimap2 -ax splice -uf ... reference.fa demux/preBroCOLI_matched.fastq | samtoo
 | :--- | :--- | :---: |
 | `magicseq` | two- or three-segment barcode (BC8 + BC8 [+ BC8]) + UMI12 | ✅ |
 | `visium` | 10x Visium spatial, BC16 + UMI12 | ✅ |
-| `10x3v3` | 10x Genomics 3′ v3 | 🚧 |
+| `10x3v3` | 10x Genomics 3′ v3 | ✅ |
 
 🚧 = recognised on the command line but not yet implemented; the run stops with an explanatory error rather than silently returning zero barcodes.
 
