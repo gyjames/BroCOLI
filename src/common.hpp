@@ -80,6 +80,14 @@ struct Stats {
     std::atomic<long long> low{0};
     std::atomic<long long> umi_collapsed{0};
     std::atomic<long long> region[4] = {};   // Exonic / Intronic / Intergenic / Ambiguous
+    // Counted from the emitted trace, so the Summary and compatible_isoform.tsv
+    // are the same numbers by construction.
+    std::atomic<long long> tr_fsm{0};
+    std::atomic<long long> tr_simfsm{0};
+    std::atomic<long long> tr_se{0};
+    std::atomic<long long> tr_ism{0};
+    std::atomic<long long> tr_simnovel{0};
+    std::atomic<long long> tr_segene{0};
 };
 inline Stats g_stats;
 

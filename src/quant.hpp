@@ -26,52 +26,16 @@ struct QuantModel {
     std::vector<std::string> tx;                 // matrix columns
     std::vector<std::string> gene;               // gene per tx
     std::vector<IntervalVec> chain;              // splice chain per tx
+    std::vector<IntervalVec> exons;              // exon blocks per tx
+    std::vector<char> is_novel;                  // 0 = annotated, 1 = novel model
     std::unordered_map<int, int> node_to_tx;     // graph node -> index into tx
 
     std::vector<std::vector<int>> rows;          // indicator rows (tx indices)
-    std::vector<int> row_kind;                   // 0 = ISM cluster, 1 = false node
-    std::vector<int> row_src;                    // cluster id / graph node id
+    // (read, trace tag) pairs carried by the row
+    std::vector<std::vector<std::pair<std::string, std::string>>> row_reads;
 
     bool empty() const { return tx.empty(); }
 };
-
-// Rows coming from ISM clusters: a cluster is compatible with every transcript
-// that contains its chain as a contiguous run. When several transcripts match,
-// only those with the highest chain-coverage ratio are kept (>= 0.5).
-inline void addIsmRows(QuantModel& qm, const ClusterSet& cs,
-                       const std::vector<int>& ismClusters) {
-    std::vector<int> hit;
-    for (int c : ismClusters) {
-        const IntervalVec& chain = cs.chain[c];
-        if (chain.empty()) continue;
-
-        hit.clear();
-        double maxRatio = 0.0;
-        for (size_t j = 0; j < qm.chain.size(); ++j) {
-            const IntervalVec& ref = qm.chain[j];
-            if (ref.size() <= chain.size()) continue;
-            if (chain.front()[0] < ref.front()[0] || chain.back()[1] > ref.back()[1]) continue;
-            if (!isContiguousSubchain(ref, chain)) continue;
-            hit.push_back(static_cast<int>(j));
-            maxRatio = std::max(maxRatio,
-                                static_cast<double>(chain.size()) / ref.size());
-        }
-        if (hit.empty()) continue;
-
-        if (hit.size() > 1 && maxRatio >= 0.5) {
-            std::vector<int> filtered;
-            for (int j : hit) {
-                const double r = static_cast<double>(chain.size()) / qm.chain[j].size();
-                if (r >= maxRatio) filtered.push_back(j);
-            }
-            if (!filtered.empty()) hit.swap(filtered);
-        }
-
-        qm.rows.push_back(hit);
-        qm.row_kind.push_back(0);
-        qm.row_src.push_back(c);
-    }
-}
 
 // Rows coming from rejected ("false") candidate chains: their reads are
 // redistributed over the accepted neighbours in the candidate graph.
@@ -111,9 +75,16 @@ inline void addFalseNodeRows(QuantModel& qm, const DistGraph& gph,
 
         std::sort(row.begin(), row.end());
         row.erase(std::unique(row.begin(), row.end()), row.end());
+        {
+            const int cid = gph.cluster_of[fn];
+            std::vector<std::pair<std::string, std::string>> rr;
+            if (cid >= 0) {
+                rr.reserve(cs.reads[cid].size());
+                for (const auto& r : cs.reads[cid]) rr.emplace_back(r, "simNovel");
+            }
+            qm.row_reads.push_back(std::move(rr));
+        }
         qm.rows.push_back(std::move(row));
-        qm.row_kind.push_back(1);
-        qm.row_src.push_back(fn);
     }
 }
 
@@ -135,7 +106,9 @@ inline void runEm(const std::vector<std::vector<int>>& rows,
 
     std::vector<double> p(n, 1.0 / static_cast<double>(n));
     std::vector<double> next(n, 0.0);
-    const int maxIter = (n > 500) ? 4 : 10;
+    // 10 iterations / 5e-2 (BroCOLI 2.0) left the ambiguous fraction far from
+    // its fixed point. The row count per group is small, so run to convergence.
+    const int maxIter = 500;
 
     for (int iter = 0; iter < maxIter; ++iter) {
         std::fill(out.begin(), out.end(), 0.0);
@@ -160,7 +133,7 @@ inline void runEm(const std::vector<std::vector<int>>& rows,
             delta += std::fabs(next[j] - p[j]);
         }
         p.swap(next);
-        if (delta <= 5e-2) break;
+        if (delta <= 1e-7) break;
     }
 }
 

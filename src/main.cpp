@@ -419,12 +419,31 @@ int main(int argc, char** argv) {
     if (opt.mode == Mode::SC)
         std::cout << "  dropped (no bc/umi): " << g_stats.drop_nobc.load() << '\n'
                   << "UMI collapsed:         " << g_stats.umi_collapsed.load() << '\n';
-    std::cout << "Single exon reads:     " << g_stats.single_exon.load() << '\n'
-              << "FSM reads:             " << g_stats.fsm.load() << '\n'
-              << "ISM reads:             " << g_stats.ism.load() << '\n'
-              << "High confidence reads: " << g_stats.high.load() << '\n'
-              << "Low confidence reads:  " << g_stats.low.load() << '\n'
-              << "-- genomic region --\n";
+    {
+        const long long fsm = g_stats.tr_fsm.load();
+        const long long simFSM = g_stats.tr_simfsm.load();
+        const long long se = g_stats.tr_se.load();
+        const long long ism = g_stats.tr_ism.load();
+        const long long novel = g_stats.tr_simnovel.load();
+        const long long seGene = g_stats.tr_segene.load();
+        const long long counted = fsm + simFSM + se + ism + novel + seGene;
+        std::cout << "-- final assignment (same as compatible_isoform.tsv) --\n"
+                  << "FSM                    " << fsm << '\n'
+                  << "simFSM                 " << simFSM << '\n'
+                  << "SE                     " << se << '\n'
+                  << "ISM                    " << ism << '\n'
+                  << "simNovel               " << novel << '\n'
+                  << "SE_gene                " << seGene << '\n'
+                  << "counted total          " << counted << '\n'
+                  << "not counted            " << (g_stats.reads_kept.load() - counted) << '\n'
+                  << "-- classification (pre-audit) --\n"
+                  << "Single exon reads:     " << g_stats.single_exon.load() << '\n'
+                  << "FSM reads:             " << g_stats.fsm.load() << '\n'
+                  << "ISM reads:             " << g_stats.ism.load() << '\n'
+                  << "High confidence reads: " << g_stats.high.load() << '\n'
+                  << "Low confidence reads:  " << g_stats.low.load() << '\n';
+    }
+    std::cout << "-- genomic region --\n";
     {
         long long tot = 0;
         for (int r = 0; r < kNumRegions; ++r) tot += g_stats.region[r].load();

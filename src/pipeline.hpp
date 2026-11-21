@@ -4,11 +4,15 @@
 #pragma once
 
 #include <algorithm>
+#include <map>
+#include <string_view>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "common.hpp"
+#include "compat.hpp"
 #include "detect.hpp"
 #include "gtf.hpp"
 #include "group.hpp"
@@ -171,9 +175,12 @@ inline GroupOutputs processGroup(const GroupData& g, const Annotation& annotatio
     }
 
     // ------------------------------------------------ single-exon reads ---
-    const SingleExonAssignment se =
+    // The heuristic assignment is kept, but its trace is rebuilt below so that
+    // reads moved by the compatibility repair are not reported twice.
+    std::vector<TraceLine> seTrace;
+    SingleExonAssignment se =
         g.single_exon.empty() ? SingleExonAssignment{}
-                              : assignSingleExon(g, anno, ca, opt, sc, trace);
+                              : assignSingleExon(g, anno, ca, opt, sc, seTrace);
 
     // ------------------------------------------------ detection -----------
     const DistGraph gph = buildGraph(anno, annoOrder, cs, sc, opt.graph_distance);
@@ -193,16 +200,19 @@ inline GroupOutputs processGroup(const GroupData& g, const Annotation& annotatio
             std::string gene, tx;
             splitTxKey(key, gene, tx);
 
+            auto ex = ca.tx_exons.find(key);
+            if (ex == ca.tx_exons.end() || ex->second.empty()) continue;
+
             qm.node_to_tx[node] = static_cast<int>(qm.tx.size());
             qm.tx.push_back(key);
             qm.gene.push_back(gene);
             qm.chain.push_back(sj->second);
+            qm.exons.push_back(ex->second);
+            qm.is_novel.push_back(0);
 
-            auto ex = ca.tx_exons.find(key);
             auto st = ca.tx_strand.find(key);
-            if (ex != ca.tx_exons.end())
-                appendAnnotatedGtf(outp.gtf, g.chrom, key, ex->second,
-                                   st == ca.tx_strand.end() ? "." : st->second);
+            appendAnnotatedGtf(outp.gtf, g.chrom, key, ex->second,
+                               st == ca.tx_strand.end() ? "." : st->second);
         } else {
             if (skipNovel) continue;
             const int cid = gph.cluster_of[node];
@@ -230,14 +240,144 @@ inline GroupOutputs processGroup(const GroupData& g, const Annotation& annotatio
             qm.tx.push_back(name);
             qm.gene.push_back(gene);
             qm.chain.push_back(chain);
+            {
+                IntervalVec nex;
+                compatBlocks(span, chain, nex);
+                qm.exons.push_back(std::move(nex));
+            }
+            qm.is_novel.push_back(1);
             appendNovelGtf(outp.gtf, g.chrom, name, gene, span, chain, strand);
 
             for (const auto& r : cs.reads[cid]) trace.push_back({r, "novel", name, gene});
         }
     }
 
-    addIsmRows(qm, cs, sc.ism);
     addFalseNodeRows(qm, gph, det, cs);
+
+    // ------------------------------------------------ compatibility rows --
+    // Both the hard assignments (FSM / simFSM / SE, kept as a prior) and the
+    // ISM matrix used to be built from splice-chain equality alone, which
+    // ignores the read's outer exons. Every read is re-checked against every
+    // annotated transcript of the locus: ambiguous reads become EM rows,
+    // impossible assignments are removed from their prior and re-placed.
+    std::unordered_set<std::string> seRepaired;
+    std::unordered_set<std::string> movedReads;
+    {
+        const size_t Tq = qm.tx.size();
+        CompatParams cp;
+        static const IntervalVec kNoSj;
+
+        std::vector<int> hits;
+        auto readHits = [&](const std::string& r) {
+            hits.clear();
+            auto cv = g.read_cov.find(r);
+            if (cv == g.read_cov.end()) return false;
+            auto sj = g.read_sjs.find(r);
+            const IntervalVec& sjs = (sj == g.read_sjs.end()) ? kNoSj : sj->second;
+            for (size_t j = 0; j < Tq; ++j) {
+                if (qm.is_novel[j]) continue;
+                const IntervalVec& ex = qm.exons[j];
+                if (ex.empty()) continue;
+                if (cv->second[1] < ex.front()[0] - cp.edge) continue;
+                if (cv->second[0] > ex.back()[1] + cp.edge) continue;
+                if (readCompatible(cv->second, sjs, ex, qm.chain[j], cp))
+                    hits.push_back(static_cast<int>(j));
+            }
+            return !hits.empty();
+        };
+
+        std::map<std::vector<int>, int> rowMap;
+        auto addRow = [&](const std::vector<int>& h, const char* cat,
+                          const std::string& read) {
+            std::vector<int> key = h;
+            std::sort(key.begin(), key.end());
+            auto it = rowMap.find(key);
+            int rid;
+            if (it == rowMap.end()) {
+                rid = static_cast<int>(qm.rows.size());
+                rowMap.emplace(key, rid);
+                qm.rows.push_back(key);
+                qm.row_reads.emplace_back();
+            } else {
+                rid = it->second;
+            }
+            qm.row_reads[rid].emplace_back(read, cat);
+        };
+
+        auto txIndex = [&](const std::string& key) {
+            auto it = std::find(qm.tx.begin(), qm.tx.end(), key);
+            return (it == qm.tx.end()) ? -1 : static_cast<int>(it - qm.tx.begin());
+        };
+
+        // 1. ISM clusters: one row per distinct compatible set (was: one row
+        //    per cluster, filtered by chain-coverage ratio). Reads that fit no
+        //    model at all keep the nearest annotated chain, so the gene totals
+        //    are not reduced by the filter.
+        for (int c : sc.ism) {
+            for (const auto& r : cs.reads[c]) {
+                if (readHits(r)) { addRow(hits, "ISM", r); continue; }
+                const IntervalVec& q = cs.chain[c];
+                int best = -1, bestD = INT_MAX;
+                for (size_t j = 0; j < Tq; ++j) {
+                    if (qm.is_novel[j] || qm.chain[j].empty()) continue;
+                    const int d = intervalUnion(qm.chain[j], q) -
+                                  intervalIntersection(qm.chain[j], q);
+                    if (d < bestD) { bestD = d; best = static_cast<int>(j); }
+                }
+                if (best >= 0) addRow(std::vector<int>{best}, "ISM_fallback", r);
+            }
+        }
+
+        // 2. Hard assignments (FSM, simFSM, SE): keep only structurally valid
+        //    ones; the rest go through the same rows.
+        std::vector<std::pair<std::string, std::vector<int>>> moved;
+        auto audit = [&](const std::string& r, int assigned) -> bool {
+            if (!readHits(r)) return true;       // no better model: keep as is
+            if (std::find(hits.begin(), hits.end(), assigned) != hits.end()) return true;
+            if (!g.read_sjs.count(r)) seRepaired.insert(r);
+            movedReads.insert(r);
+            moved.emplace_back(r, hits);
+            return false;
+        };
+        for (auto& kv : sc.fsm) {
+            const int assigned = txIndex(kv.first);
+            std::vector<std::string> keep;
+            keep.reserve(kv.second.size());
+            for (const auto& r : kv.second)
+                if (assigned < 0 || audit(r, assigned)) keep.push_back(r);
+            kv.second.swap(keep);
+        }
+        for (auto& kv : se.tx_reads) {
+            const int assigned = txIndex(kv.first);
+            std::vector<std::string> keep;
+            keep.reserve(kv.second.size());
+            for (const auto& r : kv.second)
+                if (assigned < 0 || audit(r, assigned)) keep.push_back(r);
+            kv.second.swap(keep);
+        }
+        for (auto& mv : moved) addRow(mv.second, "repaired", mv.first);
+
+        // 3. Single-exon reads that kept their assignment are still counted
+        //    directly; only the unassignable ones are reported separately.
+        std::unordered_set<std::string> seen;
+        for (const auto& kv : se.tx_reads) {
+            if (kv.second.empty()) continue;
+            std::string gene, tx;
+            splitTxKey(kv.first, gene, tx);
+            for (const auto& r : kv.second) {
+                trace.push_back({r, "SE", tx, gene});
+                seen.insert(r);
+            }
+        }
+        for (const auto& gkv : se.gene_reads) {
+            std::string gene, tx;
+            splitTxKey(gkv.first, gene, tx);
+            for (const auto& r : gkv.second) {
+                if (seen.count(r) || seRepaired.count(r)) continue;
+                trace.push_back({r, "SE_dropped", ".", gene});
+            }
+        }
+    }
 
     // ------------------------------------------------ per column ----------
     const size_t T = qm.tx.size();
@@ -294,11 +434,9 @@ inline GroupOutputs processGroup(const GroupData& g, const Annotation& annotatio
         for (int t = 0; t < cols.tables(); ++t) rowWeight[t].resize(qm.rows.size());
 
         for (size_t i = 0; i < qm.rows.size(); ++i) {
-            const int cid = (qm.row_kind[i] == 0) ? qm.row_src[i]
-                                                  : gph.cluster_of[qm.row_src[i]];
-            if (cid < 0) continue;
+            if (qm.row_reads[i].empty()) continue;
 
-            // trace: which models the reads of this cluster are compatible with
+            // trace: which models the reads of this row are compatible with
             std::string txList, geneList;
             {
                 std::set<std::string> tset, gset;
@@ -306,13 +444,11 @@ inline GroupOutputs processGroup(const GroupData& g, const Annotation& annotatio
                 for (const auto& s : tset) { if (!txList.empty()) txList += ','; txList += s; }
                 for (const auto& s : gset) { if (!geneList.empty()) geneList += ','; geneList += s; }
             }
-            const char* cat = (qm.row_kind[i] == 0) ? "ISM" : "simNovel";
-
-            for (const auto& r : cs.reads[cid]) {
+            for (const auto& rr : qm.row_reads[i]) {
                 int t, c;
-                if (!columnOf(r, t, c)) continue;
+                if (!columnOf(rr.first, t, c)) continue;
                 rowWeight[t][i][c] += 1.0;
-                trace.push_back({r, cat, txList, geneList});
+                trace.push_back({rr.first, rr.second, txList, geneList});
             }
         }
 
@@ -361,6 +497,7 @@ inline GroupOutputs processGroup(const GroupData& g, const Annotation& annotatio
 
     for (const auto& gkv : se.gene_reads)
         for (const auto& r : gkv.second) {
+            if (seRepaired.count(r)) continue;   // already counted through txCount
             int t, c;
             if (columnOf(r, t, c)) geneCount[t][gkv.first][c] += 1.0;
         }
@@ -454,6 +591,11 @@ inline GroupOutputs processGroup(const GroupData& g, const Annotation& annotatio
     for (const auto& tl : trace) {
         auto f = g.read_file.find(tl.read);
         if (f == g.read_file.end()) continue;
+        // A repaired read already has its original FSM/simFSM line in `trace`;
+        // keep only the final assignment so the file stays one line per read.
+        if (!movedReads.empty() && movedReads.count(tl.read) &&
+            (tl.category == "FSM" || tl.category == "simFSM"))
+            continue;
         outp.trace += tl.read;
         outp.trace += '\t';
         outp.trace += g.chrom;
@@ -471,7 +613,21 @@ inline GroupOutputs processGroup(const GroupData& g, const Annotation& annotatio
             outp.trace += '.';
             outp.trace += '\t';
         }
-        outp.trace += tl.category;
+        // Emitted vocabulary (internal tags are kept for the logic above):
+        //   repaired, ISM_fallback -> ISM      (model rows, same consumer)
+        //   SE_dropped             -> SE_gene  (gene-level only)
+        // The same strings are counted into g_stats.trace_*, so the Summary and
+        // compatible_isoform.tsv cannot disagree.
+        std::string_view cat = tl.category;
+        if (cat == "repaired" || cat == "ISM_fallback") cat = "ISM";
+        else if (cat == "SE_dropped") cat = "SE_gene";
+        outp.trace += cat;
+        if (cat == "FSM") g_stats.tr_fsm.fetch_add(1, std::memory_order_relaxed);
+        else if (cat == "simFSM") g_stats.tr_simfsm.fetch_add(1, std::memory_order_relaxed);
+        else if (cat == "SE") g_stats.tr_se.fetch_add(1, std::memory_order_relaxed);
+        else if (cat == "ISM") g_stats.tr_ism.fetch_add(1, std::memory_order_relaxed);
+        else if (cat == "simNovel") g_stats.tr_simnovel.fetch_add(1, std::memory_order_relaxed);
+        else if (cat == "SE_gene") g_stats.tr_segene.fetch_add(1, std::memory_order_relaxed);
         outp.trace += '\t';
         outp.trace += tl.isoform;
         outp.trace += '\t';
