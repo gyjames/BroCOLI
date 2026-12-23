@@ -90,17 +90,6 @@ conda activate brocoli
 ./prebrocoli -h
 ```
 
-### 方式 B：使用 make
-
-如果当前环境已安装所需依赖，可以执行：
-
-```console
-make check-env      # 检查 htslib / WFAligner.hpp / edlib，均应显示 "found"
-make                # 编译 brocoli 和 prebrocoli
-make test           # 仅运行单元测试
-```
-
-两种安装方式都会将编译生成的可执行文件放在仓库根目录。
 
 <a id="quick-start"></a>
 ## 🚀 快速开始
@@ -117,7 +106,7 @@ conda activate brocoli
 minimap2 -ax splice -uf ... reference.fa demux/preBroCOLI_matched.fastq | samtools sort -o aligned.bam
 
 # 3. 识别并定量转录本异构体
-./brocoli -h
+./brocoli -t 8 -b your.bam -g your.gtf -a your.fa -o output_folder_path
 ```
 
 <a id="supported-chemistries"></a>
