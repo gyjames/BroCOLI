@@ -100,17 +100,6 @@ conda activate brocoli
 ./prebrocoli -h
 ```
 
-### Option B — make
-
-Inside an environment that already provides the dependencies:
-
-```console
-make check-env      # htslib / WFAligner.hpp / edlib must all report "found"
-make                # builds brocoli and prebrocoli
-make test           # unit tests only
-```
-
-Both routes leave the executables in the repository root.
 
 ## 🚀Quick start
 
@@ -126,7 +115,7 @@ conda activate brocoli
 minimap2 -ax splice -uf ... reference.fa demux/preBroCOLI_matched.fastq | samtools sort -o aligned.bam
 
 # 3. isoform detection and quantification
-./brocoli -h
+./brocoli -t 8 -b your.bam -g your.gtf -a your.fa -o output_folder_path
 ```
 
 
